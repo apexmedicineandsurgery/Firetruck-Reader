@@ -1,468 +1,521 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-
-// --- AUDIO SYNTHESIS UTILS ---
-const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-
-const playSpraySound = () => {
-  if (audioCtx.state === 'suspended') audioCtx.resume();
-  
-  const bufferSize = audioCtx.sampleRate * 0.8; 
-  const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
-  const data = buffer.getChannelData(0);
-  
-  for (let i = 0; i < bufferSize; i++) {
-    data[i] = Math.random() * 2 - 1;
-  }
-
-  const noise = audioCtx.createBufferSource();
-  noise.buffer = buffer;
-  
-  const gain = audioCtx.createGain();
-  const filter = audioCtx.createBiquadFilter();
-  filter.type = 'lowpass';
-  filter.frequency.setValueAtTime(800, audioCtx.currentTime);
-  filter.Q.value = 1;
-
-  noise.connect(filter);
-  filter.connect(gain);
-  gain.connect(audioCtx.destination);
-  
-  const now = audioCtx.currentTime;
-  gain.gain.setValueAtTime(0, now);
-  gain.gain.linearRampToValueAtTime(0.4, now + 0.1); 
-  gain.gain.exponentialRampToValueAtTime(0.01, now + 0.8); 
-  
-  noise.start();
-};
-
-const playDingSound = () => {
-  if (audioCtx.state === 'suspended') audioCtx.resume();
-  const osc = audioCtx.createOscillator();
-  const gain = audioCtx.createGain();
-  osc.connect(gain);
-  gain.connect(audioCtx.destination);
-
-  osc.type = 'sine';
-  osc.frequency.setValueAtTime(523.25, audioCtx.currentTime); 
-  osc.frequency.exponentialRampToValueAtTime(1046.5, audioCtx.currentTime + 0.1); 
-
-  gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
-
-  osc.start();
-  osc.stop(audioCtx.currentTime + 0.5);
-};
-
-const speakWord = (text) => {
-  if ('speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = 0.9;
-    utterance.pitch = 1.1;
-    window.speechSynthesis.speak(utterance);
-  }
-};
-
-// --- GAME CONSTANTS ---
-const MAX_HOSE_LENGTH = 350; // Pixels
-const TRUCK_SPEED = 5;
-
-// --- COMPONENTS ---
-
-// The House Component
-const House = ({ letter, x, y, isOnFire, isExtinguished, isLocked, onClick }) => {
-  return (
-    <div
-      className={`absolute transition-transform duration-300 transform ${isExtinguished ? 'scale-95' : 'scale-100'}`}
-      style={{ left: x, top: y, width: '100px', height: '120px' }}
-      onClick={onClick}
-    >
-      {/* Roof */}
-      <div 
-        className={`w-0 h-0 border-l-[55px] border-l-transparent border-r-[55px] border-r-transparent border-b-[60px] 
-          ${isExtinguished ? 'border-b-blue-300' : 'border-b-red-500'} absolute -top-14 -left-1`}
-      ></div>
-      
-      {/* Body */}
-      <div className={`w-full h-full ${isExtinguished ? 'bg-blue-100' : 'bg-yellow-100'} border-4 ${isExtinguished ? 'border-blue-300' : 'border-amber-700'} flex items-center justify-center relative shadow-xl`}>
-        {/* Door */}
-        <div className="absolute bottom-0 w-8 h-12 bg-amber-900 rounded-t-lg"></div>
-        {/* Windows */}
-        <div className="absolute top-4 left-2 w-6 h-6 bg-blue-200 border-2 border-amber-900"></div>
-        <div className="absolute top-4 right-2 w-6 h-6 bg-blue-200 border-2 border-amber-900"></div>
-
-        {/* Letter */}
-        <span className={`text-5xl font-black z-10 ${isLocked ? 'opacity-30' : 'opacity-100'}`}>
-          {letter}
-        </span>
-
-        {/* Fire */}
-        {!isExtinguished && (
-          <div className={`absolute -top-20 transition-opacity duration-500 ${isOnFire ? 'opacity-100' : 'opacity-0'}`}>
-             <span className="text-7xl filter drop-shadow-orange animate-bounce block">🔥</span>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
-const Truck = ({ x, y, rotation }) => (
-  <div 
-    className="absolute w-20 h-12 flex items-center justify-center pointer-events-none z-20 transition-transform duration-100"
-    style={{ 
-      left: x, 
-      top: y, 
-      transform: `translate(-50%, -50%) rotate(${rotation}deg)` 
-    }}
-  >
-    <div className="text-6xl filter drop-shadow-lg transform -scale-x-100">🚒</div>
-  </div>
-);
-
-const FireHose = ({ start, end, isValidLength }) => {
-  // Calculate control point for curve
-  const midX = (start.x + end.x) / 2;
-  const midY = (start.y + end.y) / 2 + 50; // Slack
-
-  const pathData = `M ${start.x} ${start.y} Q ${midX} ${midY} ${end.x} ${end.y}`;
-  const color = isValidLength ? "#4B5563" : "#EF4444"; // Grey or Red if too far
-
-  return (
-    <svg className="fixed inset-0 pointer-events-none z-30" style={{ overflow: 'visible' }}>
-      <path d={pathData} stroke={color} strokeWidth="12" fill="none" strokeLinecap="round" opacity="0.8" />
-      <path d={pathData} stroke={isValidLength ? "#6B7280" : "#F87171"} strokeWidth="8" fill="none" strokeDasharray="4 8" strokeLinecap="round" opacity="1" />
-      
-      {/* Nozzle */}
-      <circle cx={end.x} cy={end.y} r="8" fill="#1F2937" />
-    </svg>
-  );
-};
-
-const WaterStream = ({ active, start, targetRect }) => {
-  if (!active || !targetRect) return null;
-
-  const dx = targetRect.left + targetRect.width / 2 - start.x;
-  const dy = targetRect.top + targetRect.height / 2 - start.y;
-  const angle = Math.atan2(dy, dx) * (180 / Math.PI);
-  const dist = Math.sqrt(dx * dx + dy * dy);
-
-  return (
-    <div 
-      className="fixed pointer-events-none z-40 origin-left"
-      style={{
-        left: start.x,
-        top: start.y,
-        width: `${dist}px`,
-        height: '14px',
-        transform: `rotate(${angle}deg)`,
-        background: 'linear-gradient(90deg, rgba(64,169,255,0.9) 0%, rgba(186,231,255,0.4) 100%)',
-        borderRadius: '7px',
-      }}
-    >
-       <div className="absolute right-0 -top-4 w-12 h-12 bg-blue-300 rounded-full animate-ping opacity-75 filter blur-sm"></div>
-    </div>
-  );
-};
-
-export default function FireTruckGame() {
-  const [words, setWords] = useState(['CAT', 'DOG', 'MOM', 'DAD', 'FIRE']);
-  const [gameState, setGameState] = useState('menu');
-  const [currentWordIndex, setCurrentWordIndex] = useState(0);
-  const [letterProgress, setLetterProgress] = useState(0);
-  
-  // Game World State
-  const [truckPos, setTruckPos] = useState({ x: 100, y: 100 });
-  const [truckRotation, setTruckRotation] = useState(0);
-  const [housePositions, setHousePositions] = useState([]);
-  
-  const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
-  const [isSpraying, setIsSpraying] = useState(false);
-  const [targetRect, setTargetRect] = useState(null);
-  const [keysPressed, setKeysPressed] = useState({});
-  const [hoseLength, setHoseLength] = useState(0);
-  
-  const textAreaRef = useRef(null);
-  const requestRef = useRef();
-
-  // --- INITIALIZATION & UTILS ---
-
-  const generatePositions = (word) => {
-    const width = window.innerWidth;
-    const height = window.innerHeight;
-    const padding = 100; // Keep away from edges
-    const positions = [];
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Fire Truck Word Rescue</title>
     
-    // Spread letters out horizontally but randomize Y slightly
-    const segmentWidth = (width - padding * 2) / (word.length);
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
     
-    for (let i = 0; i < word.length; i++) {
-      positions.push({
-        x: padding + (segmentWidth * i) + (Math.random() * 50 - 25),
-        y: padding + Math.random() * (height - padding * 2 - 200), // Avoid very bottom (controls)
-      });
-    }
-    return positions;
-  };
-
-  useEffect(() => {
-    setTruckPos({ x: window.innerWidth / 2, y: window.innerHeight - 150 });
-  }, []);
-
-  // --- INPUT HANDLING ---
-
-  useEffect(() => {
-    const handleKeyDown = (e) => setKeysPressed(prev => ({ ...prev, [e.key]: true }));
-    const handleKeyUp = (e) => setKeysPressed(prev => ({ ...prev, [e.key]: false }));
-    const handleMouseMove = (e) => setMousePos({ x: e.clientX, y: e.clientY });
-    const handleTouchMove = (e) => setMousePos({ x: e.touches[0].clientX, y: e.touches[0].clientY });
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('touchmove', handleTouchMove);
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('touchmove', handleTouchMove);
-    };
-  }, []);
-
-  // --- GAME LOOP ---
-
-  const updateTruck = useCallback(() => {
-    if (gameState !== 'playing') return;
-
-    setTruckPos(prev => {
-      let newX = prev.x;
-      let newY = prev.y;
-      let moved = false;
-      let rot = truckRotation;
-
-      if (keysPressed['ArrowUp'] || keysPressed['w']) { newY -= TRUCK_SPEED; rot = -90; moved = true; }
-      if (keysPressed['ArrowDown'] || keysPressed['s']) { newY += TRUCK_SPEED; rot = 90; moved = true; }
-      if (keysPressed['ArrowLeft'] || keysPressed['a']) { newX -= TRUCK_SPEED; rot = 0; moved = true; } // Flipped car icon needs 0 for left
-      if (keysPressed['ArrowRight'] || keysPressed['d']) { newX += TRUCK_SPEED; rot = 180; moved = true; }
-
-      // Diagonal rotations (simplistic)
-      if (keysPressed['ArrowUp'] && keysPressed['ArrowRight']) rot = -135;
-      if (keysPressed['ArrowUp'] && keysPressed['ArrowLeft']) rot = -45;
-      if (keysPressed['ArrowDown'] && keysPressed['ArrowRight']) rot = 135;
-      if (keysPressed['ArrowDown'] && keysPressed['ArrowLeft']) rot = 45;
-
-      if (moved) setTruckRotation(rot);
-
-      // Bounds check
-      newX = Math.max(40, Math.min(window.innerWidth - 40, newX));
-      newY = Math.max(40, Math.min(window.innerHeight - 40, newY));
-
-      return { x: newX, y: newY };
-    });
-
-    requestRef.current = requestAnimationFrame(updateTruck);
-  }, [keysPressed, gameState, truckRotation]);
-
-  useEffect(() => {
-    requestRef.current = requestAnimationFrame(updateTruck);
-    return () => cancelAnimationFrame(requestRef.current);
-  }, [updateTruck]);
-
-  // Calculate Hose Length
-  useEffect(() => {
-    const dx = mousePos.x - truckPos.x;
-    const dy = mousePos.y - truckPos.y;
-    setHoseLength(Math.sqrt(dx * dx + dy * dy));
-  }, [mousePos, truckPos]);
-
-
-  // --- GAME LOGIC ---
-
-  const startGame = () => {
-    let currentWords = words; // Default to existing state
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
     
-    if (gameState === 'menu' && textAreaRef.current) {
-      const rawText = textAreaRef.current.value;
-      const parsedWords = rawText.split(/[\n,]+/).map(w => w.trim().toUpperCase()).filter(w => w.length > 0);
-      
-      if (parsedWords.length > 0) {
-        setWords(parsedWords);
-        currentWords = parsedWords; // Use the new words immediately!
-      }
-    }
-    
-    setLetterProgress(0);
-    setCurrentWordIndex(0);
-    // Important: Use currentWords instead of words state to ensure sync
-    setHousePositions(generatePositions(currentWords[0]));
-    setTruckPos({ x: window.innerWidth / 2, y: window.innerHeight - 150 });
-    setGameState('playing');
-  };
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 
-  const nextWord = () => {
-     if (currentWordIndex < words.length - 1) {
-        const nextIdx = currentWordIndex + 1;
-        setCurrentWordIndex(nextIdx);
-        setLetterProgress(0);
-        setHousePositions(generatePositions(words[nextIdx]));
-      } else {
-        setGameState('victory');
-        speakWord("You are a hero! All fires are out!");
-      }
-  }
-
-  const handleHouseClick = (index, e) => {
-    // Distance check
-    if (hoseLength > MAX_HOSE_LENGTH) {
-        // Provide feedback that hose is too short?
-        return;
-    }
-
-    if (index === letterProgress) {
-      const rect = e.currentTarget.getBoundingClientRect();
-      setTargetRect(rect);
-      setIsSpraying(true);
-      playSpraySound();
-
-      setTimeout(() => {
-        setIsSpraying(false);
-        setTargetRect(null);
-        setLetterProgress(prev => prev + 1);
-        
-        if (index === words[currentWordIndex].length - 1) {
-             handleWordComplete();
+    <style>
+        body {
+            overscroll-behavior: none;
+            touch-action: none;
         }
-      }, 500);
-    }
-  };
-
-  const handleWordComplete = () => {
-    setTimeout(() => {
-      playDingSound();
-      speakWord(words[currentWordIndex]);
-      setTimeout(nextWord, 2000);
-    }, 600);
-  };
-
-  // --- UI CONTROLS FOR MOBILE ---
-  const handlePad = (key, active) => {
-    setKeysPressed(prev => ({ ...prev, [key]: active }));
-  };
-
-  // --- RENDERING ---
-
-  if (gameState === 'menu') {
-    return (
-      <div className="min-h-screen bg-orange-100 flex flex-col items-center justify-center p-4 font-sans">
-        <div className="bg-white p-8 rounded-3xl shadow-xl max-w-md w-full border-4 border-red-500">
-          <div className="text-6xl text-center mb-4">🚒</div>
-          <h1 className="text-3xl font-bold text-red-600 text-center mb-6">Fire Truck Rescue</h1>
-          <label className="block text-gray-700 font-bold mb-2">Word List:</label>
-          <textarea
-            ref={textAreaRef}
-            defaultValue={words.join('\n')}
-            className="w-full p-4 border-2 border-gray-300 rounded-xl focus:border-red-500 outline-none text-xl mb-6 h-40 uppercase"
-          />
-          <button onClick={startGame} className="w-full bg-red-600 hover:bg-red-700 text-white font-bold text-2xl py-4 rounded-full shadow-lg">Start Driving! 🏁</button>
-        </div>
-      </div>
-    );
-  }
-
-  if (gameState === 'victory') {
-    return (
-      <div className="min-h-screen bg-blue-100 flex flex-col items-center justify-center p-4">
-        <div className="text-9xl animate-bounce mb-8">🏆</div>
-        <h1 className="text-5xl font-bold text-blue-600 text-center mb-8">Hero!</h1>
-        <button onClick={() => setGameState('menu')} className="bg-green-500 hover:bg-green-600 text-white font-bold text-2xl py-6 px-12 rounded-full shadow-xl">Play Again</button>
-      </div>
-    );
-  }
-
-  const currentWord = words[currentWordIndex];
-  const isHoseValid = hoseLength <= MAX_HOSE_LENGTH;
-
-  return (
-    <div className="min-h-screen bg-green-800 flex flex-col relative overflow-hidden select-none touch-none cursor-crosshair">
-      
-      {/* Grass Pattern */}
-      <div className="absolute inset-0 opacity-10 pointer-events-none" style={{ backgroundImage: 'radial-gradient(#4ADE80 2px, transparent 2px)', backgroundSize: '30px 30px' }}></div>
-
-      {/* Roads (Decor) */}
-      <div className="absolute w-full h-32 bg-gray-600 top-1/2 transform -translate-y-1/2 border-y-4 border-yellow-400 border-dashed"></div>
-
-      {/* Truck & Hose */}
-      <FireHose start={truckPos} end={mousePos} isValidLength={isHoseValid} />
-      <Truck x={truckPos.x} y={truckPos.y} rotation={truckRotation} />
-      <WaterStream active={isSpraying} start={mousePos} targetRect={targetRect} />
-
-      {/* Hose Range Indicator (Subtle ring around truck when stretching limit) */}
-      <div 
-        className={`absolute rounded-full border-2 border-dashed pointer-events-none transition-colors duration-300 transform -translate-x-1/2 -translate-y-1/2
-            ${!isHoseValid ? 'border-red-500 bg-red-500/10' : 'border-white/20'}`}
-        style={{ 
-            left: truckPos.x, top: truckPos.y, 
-            width: MAX_HOSE_LENGTH * 2, height: MAX_HOSE_LENGTH * 2 
-        }}
-      ></div>
-
-      {/* Houses (Letters) */}
-      {housePositions.map((pos, i) => (
-        <House
-          key={i}
-          letter={currentWord[i]}
-          x={pos.x}
-          y={pos.y}
-          isOnFire={i === letterProgress}
-          isExtinguished={i < letterProgress}
-          isLocked={i > letterProgress}
-          onClick={(e) => handleHouseClick(i, e)}
-        />
-      ))}
-
-      {/* Heads Up Display */}
-      <div className="absolute top-4 left-4 right-4 flex justify-between items-start pointer-events-none">
-        <div className="bg-white/90 p-4 rounded-xl shadow-lg border-b-4 border-gray-300">
-           <div className="text-gray-500 text-xs font-bold uppercase tracking-wider">Mission</div>
-           <div className="text-3xl font-black text-gray-800 tracking-widest">{currentWord}</div>
-        </div>
+        /* Custom animations usually in tailwind config, adding manually here */
+        @keyframes bounce {
+            0%, 100% { transform: translateY(-25%); animation-timing-function: cubic-bezier(0.8, 0, 1, 1); }
+            50% { transform: translateY(0); animation-timing-function: cubic-bezier(0, 0, 0.2, 1); }
+        }
+        .animate-bounce { animation: bounce 1s infinite; }
         
-        {/* Hose Gauge */}
-        <div className={`bg-white/90 p-2 rounded-xl shadow-lg border-b-4 transition-colors ${!isHoseValid ? 'border-red-500 bg-red-100' : 'border-blue-400'}`}>
-            <div className="text-xs font-bold text-gray-500 mb-1">HOSE LENGTH</div>
-            <div className="w-32 h-4 bg-gray-200 rounded-full overflow-hidden">
+        @keyframes ping {
+            75%, 100% { transform: scale(2); opacity: 0; }
+        }
+        .animate-ping { animation: ping 1s cubic-bezier(0, 0, 0.2, 1) infinite; }
+        
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: .5; }
+        }
+        .animate-pulse { animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+        
+        /* Drop shadow helper */
+        .drop-shadow-orange { filter: drop-shadow(0 0 10px rgba(255, 165, 0, 0.8)); }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useCallback } = React;
+
+        // --- AUDIO SYNTHESIS UTILS ---
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+        const playSpraySound = () => {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            
+            const bufferSize = audioCtx.sampleRate * 0.8; 
+            const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+            const data = buffer.getChannelData(0);
+            
+            for (let i = 0; i < bufferSize; i++) {
+                data[i] = Math.random() * 2 - 1;
+            }
+
+            const noise = audioCtx.createBufferSource();
+            noise.buffer = buffer;
+            
+            const gain = audioCtx.createGain();
+            const filter = audioCtx.createBiquadFilter();
+            filter.type = 'lowpass';
+            filter.frequency.setValueAtTime(800, audioCtx.currentTime);
+            filter.Q.value = 1;
+
+            noise.connect(filter);
+            filter.connect(gain);
+            gain.connect(audioCtx.destination);
+            
+            const now = audioCtx.currentTime;
+            gain.gain.setValueAtTime(0, now);
+            gain.gain.linearRampToValueAtTime(0.4, now + 0.1); 
+            gain.gain.exponentialRampToValueAtTime(0.01, now + 0.8); 
+            
+            noise.start();
+        };
+
+        const playDingSound = () => {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(523.25, audioCtx.currentTime); 
+            osc.frequency.exponentialRampToValueAtTime(1046.5, audioCtx.currentTime + 0.1); 
+
+            gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.5);
+        };
+
+        const speakWord = (text) => {
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+                const utterance = new SpeechSynthesisUtterance(text);
+                utterance.rate = 0.9;
+                utterance.pitch = 1.1;
+                window.speechSynthesis.speak(utterance);
+            }
+        };
+
+        // --- GAME CONSTANTS ---
+        const MAX_HOSE_LENGTH = 350; // Pixels
+        const TRUCK_SPEED = 5;
+
+        // --- COMPONENTS ---
+
+        // The House Component
+        const House = ({ letter, x, y, isOnFire, isExtinguished, isLocked, onClick }) => {
+            return (
+                <div
+                className={`absolute transition-transform duration-300 transform ${isExtinguished ? 'scale-95' : 'scale-100'}`}
+                style={{ left: x, top: y, width: '100px', height: '120px' }}
+                onClick={onClick}
+                >
+                {/* Roof */}
                 <div 
-                    className={`h-full transition-all duration-200 ${!isHoseValid ? 'bg-red-500' : 'bg-blue-500'}`}
-                    style={{ width: `${Math.min(100, (hoseLength / MAX_HOSE_LENGTH) * 100)}%` }}
+                    className={`w-0 h-0 border-l-[55px] border-l-transparent border-r-[55px] border-r-transparent border-b-[60px] 
+                    ${isExtinguished ? 'border-b-blue-300' : 'border-b-red-500'} absolute -top-14 -left-1`}
                 ></div>
+                
+                {/* Body */}
+                <div className={`w-full h-full ${isExtinguished ? 'bg-blue-100' : 'bg-yellow-100'} border-4 ${isExtinguished ? 'border-blue-300' : 'border-amber-700'} flex items-center justify-center relative shadow-xl`}>
+                    {/* Door */}
+                    <div className="absolute bottom-0 w-8 h-12 bg-amber-900 rounded-t-lg"></div>
+                    {/* Windows */}
+                    <div className="absolute top-4 left-2 w-6 h-6 bg-blue-200 border-2 border-amber-900"></div>
+                    <div className="absolute top-4 right-2 w-6 h-6 bg-blue-200 border-2 border-amber-900"></div>
+
+                    {/* Letter */}
+                    <span className={`text-5xl font-black z-10 ${isLocked ? 'opacity-30' : 'opacity-100'}`}>
+                    {letter}
+                    </span>
+
+                    {/* Fire */}
+                    {!isExtinguished && (
+                    <div className={`absolute -top-20 transition-opacity duration-500 ${isOnFire ? 'opacity-100' : 'opacity-0'}`}>
+                        <span className="text-7xl filter drop-shadow-orange animate-bounce block">🔥</span>
+                    </div>
+                    )}
+                </div>
+                </div>
+            );
+        };
+
+        const Truck = ({ x, y, rotation }) => (
+            <div 
+                className="absolute w-20 h-12 flex items-center justify-center pointer-events-none z-20 transition-transform duration-100"
+                style={{ 
+                left: x, 
+                top: y, 
+                transform: `translate(-50%, -50%) rotate(${rotation}deg)` 
+                }}
+            >
+                <div className="text-6xl filter drop-shadow-lg transform -scale-x-100">🚒</div>
             </div>
-            {!isHoseValid && <div className="text-red-600 font-bold text-xs mt-1 text-center animate-pulse">DRIVE CLOSER!</div>}
-        </div>
-      </div>
+        );
 
-      {/* On-Screen Controls (D-Pad) for Touch */}
-      <div className="absolute bottom-8 right-8 z-50 flex flex-col items-center gap-2 md:hidden opacity-80">
-         <button 
-            className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
-            onTouchStart={() => handlePad('ArrowUp', true)} onTouchEnd={() => handlePad('ArrowUp', false)}
-         >▲</button>
-         <div className="flex gap-2">
-            <button 
-                className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
-                onTouchStart={() => handlePad('ArrowLeft', true)} onTouchEnd={() => handlePad('ArrowLeft', false)}
-            >◀</button>
-            <button 
-                className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
-                onTouchStart={() => handlePad('ArrowDown', true)} onTouchEnd={() => handlePad('ArrowDown', false)}
-            >▼</button>
-            <button 
-                className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
-                onTouchStart={() => handlePad('ArrowRight', true)} onTouchEnd={() => handlePad('ArrowRight', false)}
-            >▶</button>
-         </div>
-      </div>
+        const FireHose = ({ start, end, isValidLength }) => {
+            // Calculate control point for curve
+            const midX = (start.x + end.x) / 2;
+            const midY = (start.y + end.y) / 2 + 50; // Slack
 
-    </div>
-  );
-}
+            const pathData = `M ${start.x} ${start.y} Q ${midX} ${midY} ${end.x} ${end.y}`;
+            const color = isValidLength ? "#4B5563" : "#EF4444"; // Grey or Red if too far
+
+            return (
+                <svg className="fixed inset-0 pointer-events-none z-30" style={{ overflow: 'visible' }}>
+                <path d={pathData} stroke={color} strokeWidth="12" fill="none" strokeLinecap="round" opacity="0.8" />
+                <path d={pathData} stroke={isValidLength ? "#6B7280" : "#F87171"} strokeWidth="8" fill="none" strokeDasharray="4 8" strokeLinecap="round" opacity="1" />
+                
+                {/* Nozzle */}
+                <circle cx={end.x} cy={end.y} r="8" fill="#1F2937" />
+                </svg>
+            );
+        };
+
+        const WaterStream = ({ active, start, targetRect }) => {
+            if (!active || !targetRect) return null;
+
+            const dx = targetRect.left + targetRect.width / 2 - start.x;
+            const dy = targetRect.top + targetRect.height / 2 - start.y;
+            const angle = Math.atan2(dy, dx) * (180 / Math.PI);
+            const dist = Math.sqrt(dx * dx + dy * dy);
+
+            return (
+                <div 
+                className="fixed pointer-events-none z-40 origin-left"
+                style={{
+                    left: start.x,
+                    top: start.y,
+                    width: `${dist}px`,
+                    height: '14px',
+                    transform: `rotate(${angle}deg)`,
+                    background: 'linear-gradient(90deg, rgba(64,169,255,0.9) 0%, rgba(186,231,255,0.4) 100%)',
+                    borderRadius: '7px',
+                }}
+                >
+                <div className="absolute right-0 -top-4 w-12 h-12 bg-blue-300 rounded-full animate-ping opacity-75 filter blur-sm"></div>
+                </div>
+            );
+        };
+
+        function FireTruckGame() {
+            const [words, setWords] = useState(['CAT', 'DOG', 'MOM', 'DAD', 'FIRE']);
+            const [gameState, setGameState] = useState('menu');
+            const [currentWordIndex, setCurrentWordIndex] = useState(0);
+            const [letterProgress, setLetterProgress] = useState(0);
+            
+            // Game World State
+            const [truckPos, setTruckPos] = useState({ x: 100, y: 100 });
+            const [truckRotation, setTruckRotation] = useState(0);
+            const [housePositions, setHousePositions] = useState([]);
+            
+            const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
+            const [isSpraying, setIsSpraying] = useState(false);
+            const [targetRect, setTargetRect] = useState(null);
+            const [keysPressed, setKeysPressed] = useState({});
+            const [hoseLength, setHoseLength] = useState(0);
+            
+            const textAreaRef = useRef(null);
+            const requestRef = useRef();
+
+            // --- INITIALIZATION & UTILS ---
+
+            const generatePositions = (word) => {
+                const width = window.innerWidth;
+                const height = window.innerHeight;
+                const padding = 100; // Keep away from edges
+                const positions = [];
+                
+                // Spread letters out horizontally but randomize Y slightly
+                const segmentWidth = (width - padding * 2) / (word.length);
+                
+                for (let i = 0; i < word.length; i++) {
+                positions.push({
+                    x: padding + (segmentWidth * i) + (Math.random() * 50 - 25),
+                    y: padding + Math.random() * (height - padding * 2 - 200), // Avoid very bottom (controls)
+                });
+                }
+                return positions;
+            };
+
+            useEffect(() => {
+                setTruckPos({ x: window.innerWidth / 2, y: window.innerHeight - 150 });
+            }, []);
+
+            // --- INPUT HANDLING ---
+
+            useEffect(() => {
+                const handleKeyDown = (e) => setKeysPressed(prev => ({ ...prev, [e.key]: true }));
+                const handleKeyUp = (e) => setKeysPressed(prev => ({ ...prev, [e.key]: false }));
+                const handleMouseMove = (e) => setMousePos({ x: e.clientX, y: e.clientY });
+                const handleTouchMove = (e) => setMousePos({ x: e.touches[0].clientX, y: e.touches[0].clientY });
+
+                window.addEventListener('keydown', handleKeyDown);
+                window.addEventListener('keyup', handleKeyUp);
+                window.addEventListener('mousemove', handleMouseMove);
+                window.addEventListener('touchmove', handleTouchMove);
+
+                return () => {
+                window.removeEventListener('keydown', handleKeyDown);
+                window.removeEventListener('keyup', handleKeyUp);
+                window.removeEventListener('mousemove', handleMouseMove);
+                window.removeEventListener('touchmove', handleTouchMove);
+                };
+            }, []);
+
+            // --- GAME LOOP ---
+
+            const updateTruck = useCallback(() => {
+                if (gameState !== 'playing') return;
+
+                setTruckPos(prev => {
+                let newX = prev.x;
+                let newY = prev.y;
+                let moved = false;
+                let rot = truckRotation;
+
+                if (keysPressed['ArrowUp'] || keysPressed['w']) { newY -= TRUCK_SPEED; rot = -90; moved = true; }
+                if (keysPressed['ArrowDown'] || keysPressed['s']) { newY += TRUCK_SPEED; rot = 90; moved = true; }
+                if (keysPressed['ArrowLeft'] || keysPressed['a']) { newX -= TRUCK_SPEED; rot = 0; moved = true; } // Flipped car icon needs 0 for left
+                if (keysPressed['ArrowRight'] || keysPressed['d']) { newX += TRUCK_SPEED; rot = 180; moved = true; }
+
+                // Diagonal rotations (simplistic)
+                if (keysPressed['ArrowUp'] && keysPressed['ArrowRight']) rot = -135;
+                if (keysPressed['ArrowUp'] && keysPressed['ArrowLeft']) rot = -45;
+                if (keysPressed['ArrowDown'] && keysPressed['ArrowRight']) rot = 135;
+                if (keysPressed['ArrowDown'] && keysPressed['ArrowLeft']) rot = 45;
+
+                if (moved) setTruckRotation(rot);
+
+                // Bounds check
+                newX = Math.max(40, Math.min(window.innerWidth - 40, newX));
+                newY = Math.max(40, Math.min(window.innerHeight - 40, newY));
+
+                return { x: newX, y: newY };
+                });
+
+                requestRef.current = requestAnimationFrame(updateTruck);
+            }, [keysPressed, gameState, truckRotation]);
+
+            useEffect(() => {
+                requestRef.current = requestAnimationFrame(updateTruck);
+                return () => cancelAnimationFrame(requestRef.current);
+            }, [updateTruck]);
+
+            // Calculate Hose Length
+            useEffect(() => {
+                const dx = mousePos.x - truckPos.x;
+                const dy = mousePos.y - truckPos.y;
+                setHoseLength(Math.sqrt(dx * dx + dy * dy));
+            }, [mousePos, truckPos]);
+
+
+            // --- GAME LOGIC ---
+
+            const startGame = () => {
+                let currentWords = words; // Default to existing state
+                
+                if (gameState === 'menu' && textAreaRef.current) {
+                const rawText = textAreaRef.current.value;
+                const parsedWords = rawText.split(/[\n,]+/).map(w => w.trim().toUpperCase()).filter(w => w.length > 0);
+                
+                if (parsedWords.length > 0) {
+                    setWords(parsedWords);
+                    currentWords = parsedWords;
+                }
+                }
+                
+                setLetterProgress(0);
+                setCurrentWordIndex(0);
+                setHousePositions(generatePositions(currentWords[0]));
+                setTruckPos({ x: window.innerWidth / 2, y: window.innerHeight - 150 });
+                setGameState('playing');
+            };
+
+            const nextWord = () => {
+                if (currentWordIndex < words.length - 1) {
+                    const nextIdx = currentWordIndex + 1;
+                    setCurrentWordIndex(nextIdx);
+                    setLetterProgress(0);
+                    setHousePositions(generatePositions(words[nextIdx]));
+                } else {
+                    setGameState('victory');
+                    speakWord("You are a hero! All fires are out!");
+                }
+            }
+
+            const handleHouseClick = (index, e) => {
+                // Distance check
+                if (hoseLength > MAX_HOSE_LENGTH) {
+                    // Provide feedback that hose is too short?
+                    return;
+                }
+
+                if (index === letterProgress) {
+                const rect = e.currentTarget.getBoundingClientRect();
+                setTargetRect(rect);
+                setIsSpraying(true);
+                playSpraySound();
+
+                setTimeout(() => {
+                    setIsSpraying(false);
+                    setTargetRect(null);
+                    setLetterProgress(prev => prev + 1);
+                    
+                    if (index === words[currentWordIndex].length - 1) {
+                        handleWordComplete();
+                    }
+                }, 500);
+                }
+            };
+
+            const handleWordComplete = () => {
+                setTimeout(() => {
+                playDingSound();
+                speakWord(words[currentWordIndex]);
+                setTimeout(nextWord, 2000);
+                }, 600);
+            };
+
+            // --- UI CONTROLS FOR MOBILE ---
+            const handlePad = (key, active) => {
+                setKeysPressed(prev => ({ ...prev, [key]: active }));
+            };
+
+            // --- RENDERING ---
+
+            if (gameState === 'menu') {
+                return (
+                <div className="min-h-screen bg-orange-100 flex flex-col items-center justify-center p-4 font-sans">
+                    <div className="bg-white p-8 rounded-3xl shadow-xl max-w-md w-full border-4 border-red-500">
+                    <div className="text-6xl text-center mb-4">🚒</div>
+                    <h1 className="text-3xl font-bold text-red-600 text-center mb-6">Fire Truck Rescue</h1>
+                    <label className="block text-gray-700 font-bold mb-2">Word List:</label>
+                    <textarea
+                        ref={textAreaRef}
+                        defaultValue={words.join('\n')}
+                        className="w-full p-4 border-2 border-gray-300 rounded-xl focus:border-red-500 outline-none text-xl mb-6 h-40 uppercase"
+                    />
+                    <button onClick={startGame} className="w-full bg-red-600 hover:bg-red-700 text-white font-bold text-2xl py-4 rounded-full shadow-lg">Start Driving! 🏁</button>
+                    </div>
+                </div>
+                );
+            }
+
+            if (gameState === 'victory') {
+                return (
+                <div className="min-h-screen bg-blue-100 flex flex-col items-center justify-center p-4">
+                    <div className="text-9xl animate-bounce mb-8">🏆</div>
+                    <h1 className="text-5xl font-bold text-blue-600 text-center mb-8">Hero!</h1>
+                    <button onClick={() => setGameState('menu')} className="bg-green-500 hover:bg-green-600 text-white font-bold text-2xl py-6 px-12 rounded-full shadow-xl">Play Again</button>
+                </div>
+                );
+            }
+
+            const currentWord = words[currentWordIndex];
+            const isHoseValid = hoseLength <= MAX_HOSE_LENGTH;
+
+            return (
+                <div className="min-h-screen bg-green-800 flex flex-col relative overflow-hidden select-none touch-none cursor-crosshair">
+                
+                {/* Grass Pattern */}
+                <div className="absolute inset-0 opacity-10 pointer-events-none" style={{ backgroundImage: 'radial-gradient(#4ADE80 2px, transparent 2px)', backgroundSize: '30px 30px' }}></div>
+
+                {/* Roads (Decor) */}
+                <div className="absolute w-full h-32 bg-gray-600 top-1/2 transform -translate-y-1/2 border-y-4 border-yellow-400 border-dashed"></div>
+
+                {/* Truck & Hose */}
+                <FireHose start={truckPos} end={mousePos} isValidLength={isHoseValid} />
+                <Truck x={truckPos.x} y={truckPos.y} rotation={truckRotation} />
+                <WaterStream active={isSpraying} start={mousePos} targetRect={targetRect} />
+
+                {/* Hose Range Indicator (Subtle ring around truck when stretching limit) */}
+                <div 
+                    className={`absolute rounded-full border-2 border-dashed pointer-events-none transition-colors duration-300 transform -translate-x-1/2 -translate-y-1/2
+                        ${!isHoseValid ? 'border-red-500 bg-red-500/10' : 'border-white/20'}`}
+                    style={{ 
+                        left: truckPos.x, top: truckPos.y, 
+                        width: MAX_HOSE_LENGTH * 2, height: MAX_HOSE_LENGTH * 2 
+                    }}
+                ></div>
+
+                {/* Houses (Letters) */}
+                {housePositions.map((pos, i) => (
+                    <House
+                    key={i}
+                    letter={currentWord[i]}
+                    x={pos.x}
+                    y={pos.y}
+                    isOnFire={i === letterProgress}
+                    isExtinguished={i < letterProgress}
+                    isLocked={i > letterProgress}
+                    onClick={(e) => handleHouseClick(i, e)}
+                    />
+                ))}
+
+                {/* Heads Up Display */}
+                <div className="absolute top-4 left-4 right-4 flex justify-between items-start pointer-events-none">
+                    <div className="bg-white/90 p-4 rounded-xl shadow-lg border-b-4 border-gray-300">
+                    <div className="text-gray-500 text-xs font-bold uppercase tracking-wider">Mission</div>
+                    <div className="text-3xl font-black text-gray-800 tracking-widest">{currentWord}</div>
+                    </div>
+                    
+                    {/* Hose Gauge */}
+                    <div className={`bg-white/90 p-2 rounded-xl shadow-lg border-b-4 transition-colors ${!isHoseValid ? 'border-red-500 bg-red-100' : 'border-blue-400'}`}>
+                        <div className="text-xs font-bold text-gray-500 mb-1">HOSE LENGTH</div>
+                        <div className="w-32 h-4 bg-gray-200 rounded-full overflow-hidden">
+                            <div 
+                                className={`h-full transition-all duration-200 ${!isHoseValid ? 'bg-red-500' : 'bg-blue-500'}`}
+                                style={{ width: `${Math.min(100, (hoseLength / MAX_HOSE_LENGTH) * 100)}%` }}
+                            ></div>
+                        </div>
+                        {!isHoseValid && <div className="text-red-600 font-bold text-xs mt-1 text-center animate-pulse">DRIVE CLOSER!</div>}
+                    </div>
+                </div>
+
+                {/* On-Screen Controls (D-Pad) for Touch */}
+                <div className="absolute bottom-8 right-8 z-50 flex flex-col items-center gap-2 md:hidden opacity-80">
+                    <button 
+                        className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
+                        onTouchStart={() => handlePad('ArrowUp', true)} onTouchEnd={() => handlePad('ArrowUp', false)}
+                    >▲</button>
+                    <div className="flex gap-2">
+                        <button 
+                            className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
+                            onTouchStart={() => handlePad('ArrowLeft', true)} onTouchEnd={() => handlePad('ArrowLeft', false)}
+                        >◀</button>
+                        <button 
+                            className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
+                            onTouchStart={() => handlePad('ArrowDown', true)} onTouchEnd={() => handlePad('ArrowDown', false)}
+                        >▼</button>
+                        <button 
+                            className="w-14 h-14 bg-gray-800/80 rounded-lg text-white text-2xl active:bg-gray-900"
+                            onTouchStart={() => handlePad('ArrowRight', true)} onTouchEnd={() => handlePad('ArrowRight', false)}
+                        >▶</button>
+                    </div>
+                </div>
+
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<FireTruckGame />);
+    </script>
+</body>
+</html>
